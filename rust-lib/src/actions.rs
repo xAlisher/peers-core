@@ -261,22 +261,26 @@ pub(crate) fn start_delivery_bootstrap(preset: &str, entry_node: &str) {
         "messagingOverrides": { "logLevel": "ERROR" },
     });
 
-    // Pin a specific delivery entry node when one is configured. This goes in
-    // `kernelConf`, NOT at the top level: a bare WakuNodeConf key at the top
-    // level reroutes the whole config to the legacy flat parser, whose port
-    // defaults are FIXED — and fixed ports are what stops two instances sharing
-    // a host, which is how this client is tested.
+    // Pin a specific delivery entry node when one is configured.
     //
-    // Peers Android pins its own node by default. Bootstrapping through the same
-    // one is what makes desktop<->phone delivery prompt rather than depending on
-    // gossip finding its way across the cluster.
+    // This has to go at the TOP LEVEL. `kernelConf` is only recognised with
+    // `entryLayer: "kernel"`, which mounts the transport WITHOUT a messaging
+    // client — useless here; naming the layer explicitly does not help, the
+    // parser still rejects it ("Unrecognized configuration option(s) found:
+    // kernelConf"). A top-level WakuNodeConf key routes the whole config through
+    // the legacy flat parser, which still boots the full stack.
+    //
+    // COST, deliberately accepted: the flat parser uses FIXED listening-port
+    // defaults, where the layered path leaves every unpinned port 0 (OS-assigned).
+    // Fixed ports are what stops two instances sharing a host — so pinning and
+    // two-local-instance testing are mutually exclusive. Callers that need two
+    // instances on one host pass an empty delivery_node.
+    //
+    // Peers Android pins its own node by default; entering the cluster through
+    // the same one is what makes desktop<->phone delivery prompt.
     if !entry_node.is_empty() {
         tracing::info!("init: pinning delivery entry node {entry_node}");
-        // `kernelConf` is only recognised when the entry layer is named
-        // explicitly; with the implicit default the parser rejects it outright
-        // ("Unrecognized configuration option(s) found: kernelConf").
-        config["entryLayer"] = serde_json::json!("channels");
-        config["kernelConf"] = serde_json::json!({ "entryNodes": [entry_node] });
+        config["entryNodes"] = serde_json::json!([entry_node]);
     }
 
     let config_json = config.to_string();
