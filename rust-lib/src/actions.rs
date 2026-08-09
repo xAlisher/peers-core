@@ -272,6 +272,10 @@ pub(crate) fn start_delivery_bootstrap(preset: &str, entry_node: &str) {
     // gossip finding its way across the cluster.
     if !entry_node.is_empty() {
         tracing::info!("init: pinning delivery entry node {entry_node}");
+        // `kernelConf` is only recognised when the entry layer is named
+        // explicitly; with the implicit default the parser rejects it outright
+        // ("Unrecognized configuration option(s) found: kernelConf").
+        config["entryLayer"] = serde_json::json!("channels");
         config["kernelConf"] = serde_json::json!({ "entryNodes": [entry_node] });
     }
 
