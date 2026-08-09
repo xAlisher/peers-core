@@ -1,0 +1,9 @@
+target/
+result
+result-*
+.direnv/
+/include/peers_core.h
+# Builder-staged at build time (codegen.rust): the logos-rust-sdk source tree
+# and the generated module-impl scaffold. Neither is committed.
+/logos-rust-sdk-src/
+/rust-lib/generated/

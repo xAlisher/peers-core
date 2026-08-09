@@ -1,0 +1,327 @@
+name: "Headless two-instance message exchange"
+output: peers-core-exchange.md
+project_name: logos-peers-core
+release: ""
+
+intro: |
+  This tutorial shows how to use `peers_core` end to end, by example. A
+  conversation takes two parties: one shares their address, the other opens a
+  conversation with it, the first side joins, and messages flow both ways. That
+  round-trip spans **two** independent `peers_core` instances talking over the
+  live delivery network.
+
+  So the tutorial runs two headless [`logoscore`](https://github.com/logos-co/logos-logoscore-cli)
+  daemons (Alice and Bob), each loading `peers_core` and its runtime dependency
+  `delivery_module`, and drives them through the `logoscore call` CLI: `init`,
+  `get_address`, `create_conversation`, `send_message`, and reading the thread
+  back with `list_conversations` / `get_messages`.
+
+  `logoscore call` is request/response, so it never receives the module's push
+  events; instead each side **polls** its own persisted state (`status`,
+  `list_conversations`, `get_messages`) for what an event-driven consumer would
+  get as `delivery_state_changed` / `conversation_created` / `message_received`.
+  The exchange itself (an MLS group keyed from key packages exchanged through a
+  registry, end-to-end-encrypted messages over `delivery_module`) is exactly what
+  an application drives.
+
+what_you_build: "A verified end-to-end, end-to-end-encrypted message round-trip between two headless peers_core instances, with no UI."
+
+what_you_learn:
+  - "Run two isolated `logoscore` daemons on one host, selected by `--config-dir`"
+  - "Bring a `peers_core` instance online with `init()` and poll `status()` for `delivery_state == online`"
+  - "Drive the full round-trip over the CLI (share an address, open a conversation, reply) and observe receipt by polling `list_conversations` / `get_messages` instead of events"
+  - "How the `result`-bearing methods wrap their payload as `{success, value, error}` while the collection/status getters return their value directly"
+
+prerequisites:
+  - |
+    **Nix** with flakes enabled. Install from [nixos.org](https://nixos.org/download.html), then:
+
+    ```bash
+    mkdir -p ~/.config/nix
+    echo 'experimental-features = nix-command flakes' >> ~/.config/nix/nix.conf
+    ```
+  - "**A Linux or macOS machine.** Nix provides every toolchain (Qt, CMake, cargo, rustc) during the builds."
+  - "**`jq`** on `PATH` (used to read the JSON the CLI prints). GitHub runners ship it; locally, run the spec inside `nix shell nixpkgs#jq`."
+  - "**Network access.** The two delivery nodes discover each other over the `logos.test` Waku fleet; an isolated sandbox won't complete the exchange. Expect ~5-40s to reach Online and up to ~2 min for messages to propagate."
+
+sections:
+  - title: "Build the tools and the two modules"
+    step: true
+    text: |
+      Two tools drive the exchange: `logoscore` (the headless module runtime, which
+      also bundles `capability_module` under `logos/modules/`) and `lgpm` (the
+      package installer). Then the two modules the daemons load: `peers_core`, and
+      its runtime dependency `delivery_module`.
+
+      `peers_core` is built as `#lgx`, and `delivery_module` as
+      `#delivery_module-lgx`, a passthrough this flake re-exports from its own
+      delivery input, so the running `delivery_module` is the exact rev
+      `peers_core` is built against.
+    steps:
+      - title: "Build logoscore"
+        run: "nix build 'github:logos-co/logos-logoscore-cli' --out-link ./logos"
+        check_file: "logos/bin/logoscore"
+      - title: "Build lgpm"
+        run: "nix build 'github:logos-co/logos-package-manager#cli' -o lgpm"
+        check_file: "lgpm/bin/lgpm"
+      - title: "Build peers_core (the commit under test)"
+        run: "nix build \"github:logos-co/logos-peers-core{release}#lgx\" -o chat-lgx"
+        code_block: "nix build 'github:logos-co/logos-peers-core#lgx' -o chat-lgx"
+        check_file: "chat-lgx"
+        post_text: |
+          `#lgx` is the installable bundle (`peers_core` staticlib + the Qt-plugin
+          glue + `metadata.json`). `{release}` is pinned to this commit in CI via
+          `--release-for logos-peers-core=<sha>`.
+      - title: "Build delivery_module (peers_core's runtime dependency)"
+        run: "nix build \"github:logos-co/logos-peers-core{release}#delivery_module-lgx\" -o delivery-lgx"
+        code_block: "nix build 'github:logos-co/logos-peers-core#delivery_module-lgx' -o delivery-lgx"
+        check_file: "delivery-lgx"
+        post_text: |
+          Built from `peers_core`'s own flake, so the running `delivery_module` is
+          the exact rev `peers_core` is built against.
+
+  - title: "Assemble the modules directory"
+    step: true
+    text: |
+      Both daemons load from one shared modules directory: the `capability_module`
+      that ships with `logoscore`, plus the two `.lgx`s installed on top.
+    steps:
+      - title: "Install the bundled and built modules"
+        run: |
+          mkdir -p modules
+          cp -RL ./logos/modules/. ./modules/
+          ./lgpm/bin/lgpm --modules-dir ./modules --allow-unsigned install --file delivery-lgx/*.lgx
+          ./lgpm/bin/lgpm --modules-dir ./modules --allow-unsigned install --file chat-lgx/*.lgx
+        code_block: |
+          mkdir -p modules
+          cp -RL ./logos/modules/. ./modules/                       # bundled capability_module
+          lgpm --modules-dir ./modules --allow-unsigned install --file delivery-lgx/*.lgx
+          lgpm --modules-dir ./modules --allow-unsigned install --file chat-lgx/*.lgx
+        expect_contains:
+          - "Installed to:"
+
+  - title: "Start two isolated daemons"
+    step: true
+    text: |
+      One module is a per-host singleton inside a daemon, so Alice and Bob are
+      **separate daemons**. The only thing that keeps them apart is `--config-dir`:
+      it scopes each daemon's control socket, client token, and persistence to its
+      own tree, so a `logoscore call --config-dir alice ...` always reaches Alice's
+      daemon. That is also what isolates the two `peers_core` instances on disk:
+      the daemon assigns each module instance a directory under its config dir,
+      and the module stores everything there. (Their delivery nodes need no such
+      scoping: each picks its own listening ports.)
+    steps:
+      - title: "Start Alice's daemon"
+        run: "sh -c './logos/bin/logoscore --config-dir alice -D -m ./modules > alice-daemon.log 2>&1 &'"
+        code_block: "logoscore --config-dir alice -D -m ./modules > alice-daemon.log &"
+      - title: "Start Bob's daemon"
+        run: "sh -c './logos/bin/logoscore --config-dir bob -D -m ./modules > bob-daemon.log 2>&1 &'"
+        code_block: "logoscore --config-dir bob -D -m ./modules > bob-daemon.log &"
+      - title: "Wait for both control planes to come up"
+        run: |
+          for who in alice bob; do
+            up=""
+            for i in $(seq 1 30); do
+              if ./logos/bin/logoscore --config-dir "$who" list-modules >/dev/null 2>&1; then
+                up=1; echo "${who}_DAEMON_UP"; break
+              fi
+              sleep 1
+            done
+            if [ -z "$up" ]; then echo "$who daemon never came up" >&2; tail -n 40 "${who}-daemon.log" >&2; exit 1; fi
+          done
+        code_block: |
+          # poll each daemon's control plane until it answers
+          logoscore --config-dir alice list-modules
+          logoscore --config-dir bob   list-modules
+        expect_contains:
+          - "alice_DAEMON_UP"
+          - "bob_DAEMON_UP"
+      - title: "Load peers_core on each (delivery_module auto-resolves)"
+        run: |
+          ./logos/bin/logoscore --config-dir alice load-module peers_core
+          ./logos/bin/logoscore --config-dir bob   load-module peers_core
+        code_block: |
+          logoscore --config-dir alice load-module peers_core
+          logoscore --config-dir bob   load-module peers_core
+        expect_contains:
+          - "delivery_module"
+        post_text: "`peers_core` declares `dependencies: [delivery_module]`, so the host loads delivery_module on each daemon automatically."
+
+  - title: "Bring both instances online"
+    step: true
+    text: |
+      `init(config)` returns immediately and kicks off the
+      delivery bootstrap asynchronously; readiness arrives later when the
+      subscribe handshake completes and `status().delivery_state` flips to
+      `online`. Both instances are initialised **first** so their two cold Waku
+      bootstraps overlap, then each is polled; the wait is ~the slower of the two,
+      not their sum.
+    steps:
+      - title: "Initialise Alice and Bob"
+        run: |
+          ./logos/bin/logoscore --config-dir alice call peers_core init '{"delivery_preset":"logos.test"}'
+          ./logos/bin/logoscore --config-dir bob   call peers_core init '{"delivery_preset":"logos.test"}'
+        code_block: |
+          logoscore --config-dir alice call peers_core init '{"delivery_preset":"logos.test"}'
+          logoscore --config-dir bob   call peers_core init '{"delivery_preset":"logos.test"}'
+        expect_contains:
+          - '"status":"ok"'
+        post_text: |
+          `init` takes a `ChatConfig` record, and every field of it is optional:
+          `log_level` is left out here, so the chat core logs at its default. The
+          record arrives as its JSON text because `logoscore call` coerces an
+          argument to a bool, a number or a string, never to an object.
+
+          Neither storage nor ports need an argument: each instance uses the
+          directory its daemon assigned it, and its delivery node listens on
+          ports it picks itself.
+      - title: "Wait for both to reach Online"
+        run: |
+          for who in alice bob; do
+            online=""
+            for i in $(seq 1 60); do
+              out=$(./logos/bin/logoscore --config-dir "$who" call peers_core status 2>/dev/null || true)
+              case "$out" in
+                *'"delivery_state":"online"'*) online=1; echo "${who}_ONLINE"; break;;
+                *'"delivery_state":"error"'*) echo "$who delivery error: $out" >&2; tail -n 40 "${who}-daemon.log" >&2; exit 1;;
+              esac
+              sleep 2
+            done
+            if [ -z "$online" ]; then echo "$who never came online" >&2; tail -n 40 "${who}-daemon.log" >&2; exit 1; fi
+          done
+        code_block: |
+          # poll status() until delivery_state == online (fail fast on "error")
+          logoscore --config-dir alice call peers_core status
+          logoscore --config-dir bob   call peers_core status
+        expect_contains:
+          - "alice_ONLINE"
+          - "bob_ONLINE"
+        post_text: |
+          `status()` returns the `Status` record directly under `result`
+          (`{"status":"ok","result":{"delivery_state":"online",...}}`), unlike the
+          `result`-bearing methods below, which nest their payload one level deeper.
+
+  - title: "The round-trip"
+    step: true
+    text: |
+      Alice shares her address, Bob opens a DirectV1 conversation with her, Alice
+      joins via the invite, then Bob sends the first message and Alice replies — a
+      bidirectional round-trip between two independent headless instances.
+    steps:
+      - title: "Alice publishes her address"
+        run: |
+          out=$(./logos/bin/logoscore --config-dir alice call peers_core get_address)
+          echo "$out"
+          echo "$out" | jq -j '.result' > alice-addr.txt
+          echo "alice address: $(cat alice-addr.txt)"
+        code_block: |
+          logoscore --config-dir alice call peers_core get_address | jq -j '.result' > alice-addr.txt
+        expect_contains:
+          - "alice address:"
+        check_file: "alice-addr.txt"
+        post_text: |
+          `get_address` returns the LIDL `tstr` type, so its payload is the string
+          directly at `.result` — Alice's installation address, what a peer needs to
+          open a conversation with her. Her key package was published to the registry
+          during `init`, so the address alone lets Bob reach her.
+      - title: "Bob opens a conversation with Alice"
+        run: |
+          out=$(./logos/bin/logoscore --config-dir bob call peers_core create_conversation @alice-addr.txt)
+          echo "$out"
+          echo "$out" | jq -e '.result.success == true' >/dev/null || { echo "create_conversation failed: $out" >&2; exit 1; }
+          echo "$out" | jq -j '.result.value' > bob-convo.txt
+          echo "bob convo: $(cat bob-convo.txt)"
+        code_block: |
+          logoscore --config-dir bob call peers_core create_conversation @alice-addr.txt
+        expect_contains:
+          - '"status":"ok"'
+          - "bob convo:"
+        post_text: |
+          `@alice-addr.txt` feeds Alice's address as the argument. Bob fetches her
+          key package from the registry and sends her an MLS invite; `result.value`
+          is Bob's conversation id. The first message is sent separately, once Alice
+          has joined.
+      - title: "Alice joins the conversation"
+        run: |
+          for i in $(seq 1 50); do
+            cid=$(./logos/bin/logoscore --config-dir alice call peers_core list_conversations 2>/dev/null | jq -r '.result[0].convo_id // empty')
+            if [ -n "$cid" ]; then echo "$cid" > alice-convo.txt; echo "ALICE_HAS_CONVO $cid"; break; fi
+            sleep 3
+          done
+          [ -s alice-convo.txt ] || { echo "alice never joined the conversation" >&2; exit 1; }
+        code_block: |
+          # poll until Alice has processed the invite and joined
+          logoscore --config-dir alice call peers_core list_conversations | jq -r '.result[0].convo_id'
+        expect_contains:
+          - "ALICE_HAS_CONVO"
+        post_text: |
+          DirectV1 is group-based, so both sides share one conversation id (the
+          group id) — unlike PrivateV1's asymmetric ids. Once the conversation
+          appears, Alice has joined and subscribed to its delivery address, so she
+          is ready to receive messages on it.
+      - title: "Bob sends the first message"
+        run: |
+          cid=$(cat bob-convo.txt)
+          ./logos/bin/logoscore --config-dir bob call peers_core send_message "$cid" hello-from-bob
+        code_block: |
+          logoscore --config-dir bob call peers_core send_message "$BOB_CONVO" hello-from-bob
+        expect_contains:
+          - '"status":"ok"'
+        post_text: |
+          Bob sends only after Alice has joined (previous step), so the message
+          reaches her subscribed thread rather than racing ahead of her join.
+      - title: "Alice receives Bob's message"
+        run: |
+          cid=$(cat alice-convo.txt)
+          for i in $(seq 1 50); do
+            msgs=$(./logos/bin/logoscore --config-dir alice call peers_core get_messages "$cid" 2>/dev/null || true)
+            case "$msgs" in *'"content":"hello-from-bob"'*) echo "ALICE_GOT_BOB_MSG"; exit 0;; esac
+            sleep 3
+          done
+          echo "alice never received bob's message" >&2; exit 1
+        code_block: |
+          logoscore --config-dir alice call peers_core get_messages "$ALICE_CONVO"
+        expect_contains:
+          - "ALICE_GOT_BOB_MSG"
+        post_text: |
+          DirectV1 gives both sides the **same** conversation id (the MLS group id).
+          Received messages are persisted and surface via `get_messages` with no
+          event subscription; `list_conversations` / `get_messages` return their
+          arrays directly under `result`.
+      - title: "Alice replies"
+        run: |
+          cid=$(cat alice-convo.txt)
+          ./logos/bin/logoscore --config-dir alice call peers_core send_message "$cid" hi-bob-got-it
+        code_block: |
+          logoscore --config-dir alice call peers_core send_message "$ALICE_CONVO" hi-bob-got-it
+        expect_contains:
+          - '"status":"ok"'
+      - title: "Bob receives Alice's reply"
+        run: |
+          cid=$(cat bob-convo.txt)
+          for i in $(seq 1 50); do
+            msgs=$(./logos/bin/logoscore --config-dir bob call peers_core get_messages "$cid" 2>/dev/null || true)
+            case "$msgs" in *'"content":"hi-bob-got-it"'*) echo "BOB_GOT_REPLY"; exit 0;; esac
+            sleep 3
+          done
+          echo "bob never received alice's reply" >&2; exit 1
+        code_block: |
+          logoscore --config-dir bob call peers_core get_messages "$BOB_CONVO"
+        expect_contains:
+          - "BOB_GOT_REPLY"
+        post_text: |
+          The same path in reverse: a real bidirectional, end-to-end-encrypted
+          round-trip between two independent headless `peers_core` instances.
+
+  - title: "Stop the daemons"
+    step: true
+    steps:
+      - title: "Shut both down gracefully"
+        run: |
+          ./logos/bin/logoscore --config-dir alice stop || true
+          ./logos/bin/logoscore --config-dir bob   stop || true
+        code_block: |
+          logoscore --config-dir alice stop
+          logoscore --config-dir bob   stop
+        post_text: "Always stop through the control socket rather than killing the process group: two daemons share one shell here."

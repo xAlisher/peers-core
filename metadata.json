@@ -1,0 +1,49 @@
+{
+  "name": "peers_core",
+  "display_name": "Peers Core",
+  "version": "0.2.2-peers.1",
+  "description": "Peers chat core \u2014 MLS conversations over delivery_module, built on peers-libchat so it speaks the same graph-hiding wire format as Peers Android.",
+  "author": "Logos Core Team",
+  "type": "core",
+  "interface": "cdylib",
+  "category": "chat",
+  "main": "peers_core_plugin",
+  "dependencies": [
+    "delivery_module"
+  ],
+  "include": [],
+  "capabilities": [],
+  "codegen": {
+    "lidl": "rust-lib/peers_core.lidl",
+    "rust": {
+      "crate": "rust-lib"
+    }
+  },
+  "dependency_overrides": {
+    "delivery_module": {
+      "file": "rust-lib/deps/delivery_module.lidl"
+    }
+  },
+  "nix": {
+    "external_libraries": [],
+    "packages": {
+      "build": [],
+      "runtime": []
+    },
+    "cmake": {
+      "find_packages": [],
+      "extra_include_dirs": []
+    },
+    "rust": {
+      "toolchain": "1.95.0",
+      "packages": {
+        "build": [
+          "pkg-config",
+          "perl",
+          "protobuf"
+        ],
+        "runtime": []
+      }
+    }
+  }
+}
