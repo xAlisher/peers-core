@@ -13,6 +13,7 @@ use std::sync::Arc;
 
 use libchat::ChatStorage;
 use logos_account::TestLogosAccount;
+use crypto::Ed25519SigningKey;
 use logos_generic_chat::{
     ChatClientBuilder, ContactRegistry, DelegateSigner, GroupMetadata, RegistryPublishMode,
     StorageConfig,
@@ -93,6 +94,59 @@ struct StatusView {
 
 // ── Lifecycle ────────────────────────────────────────────────────────────────
 
+/// The account and device signing keys, loaded from `identity.key` under the
+/// module's persistence path, or generated and written there on first run.
+///
+/// The file is 64 bytes: account key then device key. It holds PRIVATE KEYS in
+/// the clear, so it is created 0600 — the surrounding store is unencrypted
+/// anyway while `PERSISTENCE_ENABLED` is off, and pretending otherwise would be
+/// worse than saying it. Anything unreadable or the wrong length is replaced
+/// rather than refused: a corrupt identity file must not brick the module, and
+/// the cost is the same fresh address you would have had regardless.
+fn load_or_create_identity(persistence_path: &str) -> (Ed25519SigningKey, Ed25519SigningKey) {
+    let path = PathBuf::from(format!("{persistence_path}/identity.key"));
+
+    if let Ok(bytes) = fs::read(&path) {
+        if bytes.len() == 64 {
+            let mut acct = [0u8; 32];
+            let mut dev = [0u8; 32];
+            acct.copy_from_slice(&bytes[..32]);
+            dev.copy_from_slice(&bytes[32..]);
+            tracing::info!("init: reusing the persisted identity");
+            return (
+                Ed25519SigningKey::from_bytes(&acct),
+                Ed25519SigningKey::from_bytes(&dev),
+            );
+        }
+        tracing::warn!(
+            "init: identity.key is {} bytes, expected 64 — minting a new identity",
+            bytes.len()
+        );
+    }
+
+    let account_key = Ed25519SigningKey::generate();
+    let delegate_key = Ed25519SigningKey::generate();
+
+    let mut blob = Vec::with_capacity(64);
+    blob.extend_from_slice(&account_key.to_bytes());
+    blob.extend_from_slice(&delegate_key.to_bytes());
+    match fs::write(&path, &blob) {
+        Ok(()) => {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o600));
+            }
+            tracing::info!("init: minted a new identity and persisted it");
+        }
+        // Not fatal: the module still works, the address just will not survive a
+        // restart. Say which it is instead of failing to start.
+        Err(e) => tracing::warn!("init: could not persist the identity ({e}); it is ephemeral"),
+    }
+
+    (account_key, delegate_key)
+}
+
 pub(crate) fn initialize() -> Result<ModuleState, InitError> {
     // A host that never set a persistence base path still stamps a context, with
     // the path left empty, so emptiness is the "host not configured" signal.
@@ -145,9 +199,22 @@ pub(crate) fn initialize() -> Result<ModuleState, InitError> {
     // the account address resolves this device's key package and opens a
     // DirectV1 conversation. account != device: the client routes on the
     // delegate's signer id; the account address is what we share.
-    let account = TestLogosAccount::new();
+    // PERSISTENT IDENTITY.
+    //
+    // Both keys used to be minted fresh on every launch, so the address a peer
+    // had saved was dead the moment the app restarted — you re-added the contact
+    // every time. The keys are now kept in the module's own persistence path and
+    // rehydrated, which is what `TestLogosAccount::from_signing_key` and
+    // `DelegateSigner::from_signing_key` exist for.
+    //
+    // This makes the ADDRESS stable. It does NOT make conversations survive: MLS
+    // state is still in-memory (see `PERSISTENCE_ENABLED` — libchat has no
+    // DirectV1 reload path), so a peer must still start a new conversation after
+    // a restart. Saying that plainly beats implying chats come back.
+    let (account_key, delegate_key) = load_or_create_identity(&persistence_path);
+    let account = TestLogosAccount::from_signing_key(account_key);
     let account_addr = account.address();
-    let delegate = DelegateSigner::random();
+    let delegate = DelegateSigner::from_signing_key(delegate_key);
     let device_key = delegate.public_key().clone();
     let transport = SdkDelivery::new(inbound_rx, subscribe_tx);
     // Submit over the registry's HTTP API, which acknowledges each bundle. The

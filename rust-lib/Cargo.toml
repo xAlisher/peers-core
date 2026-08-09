@@ -41,6 +41,12 @@ libchat        = { git = "https://github.com/xAlisher/peers-libchat.git", packag
 # the shared account address. Enable `dev` on our own dep so its availability
 # doesn't hinge on another crate happening to turn the feature on.
 logos-account  = { git = "https://github.com/xAlisher/peers-libchat.git", package = "logos-account", features = ["dev"], rev = "e5e26835d9e582113755d6adb271e66b4da56f34" }
+# `Ed25519SigningKey` — the key type behind both the account address and the
+# device identity. Needed directly so the two can be PERSISTED and rehydrated
+# (`TestLogosAccount::from_signing_key` / `DelegateSigner::from_signing_key`),
+# which is what keeps our address stable across restarts. Same rev as the rest,
+# or the key types would be two distinct types to the compiler.
+crypto         = { git = "https://github.com/xAlisher/peers-libchat.git", package = "crypto", rev = "e5e26835d9e582113755d6adb271e66b4da56f34" }
 # The client hands back a `Receiver<Event>` and drains a `Receiver<Vec<u8>>`
 # through its `Transport`, so the module's plumbing speaks the same channel type.
 crossbeam-channel = "0.5"
