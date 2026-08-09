@@ -249,18 +249,33 @@ pub(crate) fn initialize() -> Result<ModuleState, InitError> {
 /// peers_core can't coexist with another delivery_module consumer today. Drop
 /// these calls once the host bootstraps delivery_module and exposes it
 /// ready-to-use.
-pub(crate) fn start_delivery_bootstrap(preset: &str) {
+pub(crate) fn start_delivery_bootstrap(preset: &str, entry_node: &str) {
     // The layered app-developer shape from delivery_module's docs. Only wrapper
     // keys may sit at the top level: any bare key (a top-level logLevel included)
     // reroutes the config to the legacy flat parser, whose port defaults are
     // fixed values — the layered path defaults every unpinned listening port to
     // 0 (OS-assigned), which is what keeps instances sharing a host apart.
-    let config_json = serde_json::json!({
+    let mut config = serde_json::json!({
         "mode": "Core",
         "preset": preset,
         "messagingOverrides": { "logLevel": "ERROR" },
-    })
-    .to_string();
+    });
+
+    // Pin a specific delivery entry node when one is configured. This goes in
+    // `kernelConf`, NOT at the top level: a bare WakuNodeConf key at the top
+    // level reroutes the whole config to the legacy flat parser, whose port
+    // defaults are FIXED — and fixed ports are what stops two instances sharing
+    // a host, which is how this client is tested.
+    //
+    // Peers Android pins its own node by default. Bootstrapping through the same
+    // one is what makes desktop<->phone delivery prompt rather than depending on
+    // gossip finding its way across the cluster.
+    if !entry_node.is_empty() {
+        tracing::info!("init: pinning delivery entry node {entry_node}");
+        config["kernelConf"] = serde_json::json!({ "entryNodes": [entry_node] });
+    }
+
+    let config_json = config.to_string();
 
     crate::modules()
         .delivery_module

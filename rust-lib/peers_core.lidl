@@ -61,6 +61,16 @@ module peers_core {
   type ChatConfig {
     ; The delivery network to join. Empty or absent means "logos.test".
     ? delivery_preset: tstr
+    ; A delivery entry node to pin, as a libp2p multiaddr
+    ; ("/dns4/<host>/tcp/<port>/p2p/<peerId>"). Absent or empty uses the preset's
+    ; own bootstrap nodes.
+    ;
+    ; Peers Android pins its own node by default, and two clients that bootstrap
+    ; through different nodes can take a long time to find each other on a large
+    ; cluster — or not at all when a shard's fleet nodes are down. Pinning the
+    ; SAME node as the phone is what makes desktop<->phone delivery prompt and
+    ; reliable.
+    ? delivery_node: tstr
     ; How much of the chat core's own account of a run to log:
     ; "error" | "warn" | "info" | "debug" | "trace". Absent or unrecognised
     ; means "info". Read once, at init: a later init leaves it as it was.

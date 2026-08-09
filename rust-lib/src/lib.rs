@@ -123,7 +123,7 @@ impl PeersCoreModule for PeersCoreModuleImpl {
                 // State is installed and the module lock is released; only now
                 // bootstrap delivery, so its async completion callbacks acquire
                 // a free lock instead of re-entering the one init holds.
-                actions::start_delivery_bootstrap(preset);
+                actions::start_delivery_bootstrap(preset, config_field(&config, "delivery_node"));
                 Ok(Value::Null)
             }
             Ok(Ok(InstallOutcome::AlreadyInstalled)) => {
