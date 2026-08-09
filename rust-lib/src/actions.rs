@@ -255,35 +255,39 @@ pub(crate) fn start_delivery_bootstrap(preset: &str, entry_node: &str) {
     // reroutes the config to the legacy flat parser, whose port defaults are
     // fixed values — the layered path defaults every unpinned listening port to
     // 0 (OS-assigned), which is what keeps instances sharing a host apart.
-    let mut config = serde_json::json!({
-        "mode": "Core",
-        "preset": preset,
-        "messagingOverrides": { "logLevel": "ERROR" },
-    });
-
-    // Pin a specific delivery entry node when one is configured.
+    // Two shapes, chosen by whether an entry node is pinned.
     //
-    // This has to go at the TOP LEVEL. `kernelConf` is only recognised with
-    // `entryLayer: "kernel"`, which mounts the transport WITHOUT a messaging
-    // client — useless here; naming the layer explicitly does not help, the
-    // parser still rejects it ("Unrecognized configuration option(s) found:
-    // kernelConf"). A top-level WakuNodeConf key routes the whole config through
-    // the legacy flat parser, which still boots the full stack.
+    // LAYERED (default): wrapper keys only. Every unpinned listening port
+    // defaults to 0 (OS-assigned), which is what lets two instances share a
+    // host — the way this client is tested. But the layered parser accepts no
+    // entry-node key at all: `kernelConf` is only valid with
+    // `entryLayer: "kernel"` (transport with no messaging client), and a bare
+    // `entryNodes` alongside the wrapper keys is rejected outright.
     //
-    // COST, deliberately accepted: the flat parser uses FIXED listening-port
-    // defaults, where the layered path leaves every unpinned port 0 (OS-assigned).
-    // Fixed ports are what stops two instances sharing a host — so pinning and
-    // two-local-instance testing are mutually exclusive. Callers that need two
-    // instances on one host pass an empty delivery_node.
+    // FLAT (when pinning): bare WakuNodeConf keys, which still boot the full
+    // stack and DO accept `entryNodes`. `preset` is valid here too (it is a
+    // real WakuNodeConf field, cf. the --preset flag), so we keep the network
+    // and gain the pin. Cost: the flat parser uses FIXED listening-port
+    // defaults, so two pinned instances cannot share a host.
     //
-    // Peers Android pins its own node by default; entering the cluster through
-    // the same one is what makes desktop<->phone delivery prompt.
-    if !entry_node.is_empty() {
+    // Peers Android pins its own node; entering the cluster through the same
+    // one is what makes desktop<->phone delivery prompt.
+    let config_json = if entry_node.is_empty() {
+        serde_json::json!({
+            "mode": "Core",
+            "preset": preset,
+            "messagingOverrides": { "logLevel": "ERROR" },
+        })
+        .to_string()
+    } else {
         tracing::info!("init: pinning delivery entry node {entry_node}");
-        config["entryNodes"] = serde_json::json!([entry_node]);
-    }
-
-    let config_json = config.to_string();
+        serde_json::json!({
+            "preset": preset,
+            "relay": true,
+            "entryNodes": [entry_node],
+        })
+        .to_string()
+    };
 
     crate::modules()
         .delivery_module
