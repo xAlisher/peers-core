@@ -114,6 +114,66 @@ pub(crate) struct AppState {
     pub deleted: HashSet<String>,
 }
 
+/// Drop display sessions whose cryptographic state libchat cannot reload.
+/// DirectV1 delegates to persisted GroupV1 state and is restart-safe at the
+/// pinned libchat revision. GroupV2 remains explicitly non-reloadable upstream,
+/// so retaining those rows would present a dead conversation as usable.
+pub(crate) fn discard_non_reloadable_sessions(state: &mut AppState, has_crypto_store: bool) {
+    if !has_crypto_store {
+        state.chats.clear();
+        return;
+    }
+    state
+        .chats
+        .retain(|_, session| session.kind == ConversationKind::Direct);
+}
+
+pub(crate) fn load_restart_state(
+    path: &Path,
+    has_crypto_store: bool,
+) -> io::Result<(AppState, bool)> {
+    let mut state = load_state(path);
+    let mut archived = false;
+    let mut backup_path = None;
+    if !has_crypto_store && !state.chats.is_empty() {
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let backup = path.with_file_name(format!(
+            "history.pre-persistence.{}.{stamp}.json",
+            std::process::id()
+        ));
+        fs::hard_link(path, &backup)?;
+        fs::remove_file(path)?;
+        #[cfg(unix)]
+        if let Some(parent) = path.parent() {
+            fs::File::open(parent)?.sync_all()?;
+        }
+        archived = true;
+        backup_path = Some(backup);
+    }
+    discard_non_reloadable_sessions(&mut state, has_crypto_store);
+    if archived {
+        if let Err(save_error) = save_state(&state, path) {
+            let backup = backup_path
+                .as_ref()
+                .ok_or_else(|| io::Error::other("archived migration state has no backup path"))?;
+            fs::hard_link(backup, path).map_err(|restore_error| {
+                io::Error::other(format!(
+                    "save sanitized migration state failed ({save_error}); restoring original failed ({restore_error})"
+                ))
+            })?;
+            #[cfg(unix)]
+            if let Some(parent) = path.parent() {
+                fs::File::open(parent)?.sync_all()?;
+            }
+            return Err(save_error);
+        }
+    }
+    Ok((state, archived))
+}
+
 pub(crate) fn load_state(path: &Path) -> AppState {
     if !path.exists() {
         return AppState::default();
@@ -262,6 +322,114 @@ mod tests {
         let loaded = load_state(&p);
         assert!(loaded.deleted.contains("abc"));
         assert!(loaded.deleted.contains("xyz"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn restart_state_keeps_direct_sessions_and_discards_non_reloadable_groups() {
+        let mut state = AppState::default();
+        state.chats.insert(
+            "direct".into(),
+            ChatSession {
+                chat_id: "direct".into(),
+                nickname: Some("peer".into()),
+                kind: ConversationKind::Direct,
+                name: None,
+                description: None,
+                messages: vec![DisplayMessage {
+                    from_self: true,
+                    content: "survives".into(),
+                    timestamp_ms: 1,
+                    sender: None,
+                }],
+            },
+        );
+        state.chats.insert(
+            "group".into(),
+            ChatSession {
+                chat_id: "group".into(),
+                nickname: None,
+                kind: ConversationKind::Group,
+                name: Some("not reloadable".into()),
+                description: None,
+                messages: Vec::new(),
+            },
+        );
+
+        discard_non_reloadable_sessions(&mut state, true);
+
+        assert!(state.chats.contains_key("direct"));
+        assert_eq!(state.chats["direct"].messages[0].content, "survives");
+        assert!(!state.chats.contains_key("group"));
+    }
+
+    #[test]
+    fn pre_persistence_history_is_not_presented_as_live_without_crypto_state() {
+        let mut state = AppState {
+            installation_name: Some("kept".into()),
+            ..AppState::default()
+        };
+        state.chats.insert(
+            "old-direct".into(),
+            ChatSession {
+                chat_id: "old-direct".into(),
+                nickname: None,
+                kind: ConversationKind::Direct,
+                name: None,
+                description: None,
+                messages: Vec::new(),
+            },
+        );
+
+        discard_non_reloadable_sessions(&mut state, false);
+
+        assert!(state.chats.is_empty());
+        assert_eq!(state.installation_name.as_deref(), Some("kept"));
+    }
+
+    #[test]
+    fn pre_persistence_history_is_archived_verbatim() {
+        let dir = fresh_tmp("pre-persistence");
+        let path = dir.join("history.json");
+        let mut state = AppState {
+            installation_name: Some("kept".into()),
+            ..AppState::default()
+        };
+        state.chats.insert(
+            "old-direct".into(),
+            ChatSession {
+                chat_id: "old-direct".into(),
+                nickname: None,
+                kind: ConversationKind::Direct,
+                name: None,
+                description: None,
+                messages: Vec::new(),
+            },
+        );
+        save_state(&state, &path).unwrap();
+        let original = fs::read(&path).unwrap();
+
+        let (loaded, archived) = load_restart_state(&path, false).unwrap();
+
+        assert!(archived);
+        assert!(loaded.chats.is_empty());
+        assert_eq!(loaded.installation_name.as_deref(), Some("kept"));
+        assert!(path.exists());
+        let sanitized = load_state(&path);
+        assert!(sanitized.chats.is_empty());
+        assert_eq!(sanitized.installation_name.as_deref(), Some("kept"));
+        let backups: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|entry| {
+                entry
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with("history.pre-persistence.")
+            })
+            .collect();
+        assert_eq!(backups.len(), 1);
+        assert_eq!(fs::read(backups[0].path()).unwrap(), original);
         let _ = fs::remove_dir_all(&dir);
     }
 

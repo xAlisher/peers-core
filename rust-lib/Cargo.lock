@@ -3413,6 +3413,7 @@ dependencies = [
  "crossbeam-channel",
  "crypto",
  "hex",
+ "libc",
  "libchat",
  "logos-account",
  "logos-generic-chat",

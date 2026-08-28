@@ -5,15 +5,15 @@
 //! lock — never the reverse — so the two can't deadlock. `lib.rs` invokes these
 //! from the `PeersCoreModule` trait implementation.
 
-use std::fs;
-use std::io;
+use std::fs::{self, OpenOptions};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
+use crypto::Ed25519SigningKey;
 use libchat::ChatStorage;
 use logos_account::TestLogosAccount;
-use crypto::Ed25519SigningKey;
 use logos_generic_chat::{
     ChatClientBuilder, ContactRegistry, DelegateSigner, GroupMetadata, RegistryPublishMode,
     StorageConfig,
@@ -33,7 +33,7 @@ use crate::module::{
     DeliveryStateKind, Display, ModuleState, PERSISTENCE_ENABLED,
 };
 use crate::persistence::{
-    load_state, save_state, AppState, ChatSession, ConversationKind, DisplayMessage,
+    load_restart_state, save_state, ChatSession, ConversationKind, DisplayMessage,
 };
 
 /// Failure modes for the steady-state methods (post-`initialize`).
@@ -98,30 +98,24 @@ struct StatusView {
 /// module's persistence path, or generated and written there on first run.
 ///
 /// The file is 64 bytes: account key then device key. It holds PRIVATE KEYS in
-/// the clear, so it is created 0600 — the surrounding store is unencrypted
-/// anyway while `PERSISTENCE_ENABLED` is off, and pretending otherwise would be
-/// worse than saying it. Anything unreadable or the wrong length is replaced
-/// rather than refused: a corrupt identity file must not brick the module, and
-/// the cost is the same fresh address you would have had regardless.
-fn load_or_create_identity(persistence_path: &str) -> (Ed25519SigningKey, Ed25519SigningKey) {
+/// the clear, so it is atomically created 0600 and never logged. Once persistence
+/// is enabled it also keys SQLCipher; unreadable or corrupt content therefore
+/// fails closed instead of minting a new identity and orphaning the database.
+fn load_or_create_identity(
+    persistence_path: &str,
+) -> io::Result<(Ed25519SigningKey, Ed25519SigningKey)> {
     let path = PathBuf::from(format!("{persistence_path}/identity.key"));
 
-    if let Ok(bytes) = fs::read(&path) {
-        if bytes.len() == 64 {
-            let mut acct = [0u8; 32];
-            let mut dev = [0u8; 32];
-            acct.copy_from_slice(&bytes[..32]);
-            dev.copy_from_slice(&bytes[32..]);
-            tracing::info!("init: reusing the persisted identity");
-            return (
-                Ed25519SigningKey::from_bytes(&acct),
-                Ed25519SigningKey::from_bytes(&dev),
-            );
-        }
-        tracing::warn!(
-            "init: identity.key is {} bytes, expected 64 — minting a new identity",
-            bytes.len()
-        );
+    if let Some(bytes) = read_private_identity(&path)? {
+        let mut acct = [0u8; 32];
+        let mut dev = [0u8; 32];
+        acct.copy_from_slice(&bytes[..32]);
+        dev.copy_from_slice(&bytes[32..]);
+        tracing::info!("init: reusing the persisted identity");
+        return Ok((
+            Ed25519SigningKey::from_bytes(&acct),
+            Ed25519SigningKey::from_bytes(&dev),
+        ));
     }
 
     let account_key = Ed25519SigningKey::generate();
@@ -130,21 +124,83 @@ fn load_or_create_identity(persistence_path: &str) -> (Ed25519SigningKey, Ed2551
     let mut blob = Vec::with_capacity(64);
     blob.extend_from_slice(&account_key.to_bytes());
     blob.extend_from_slice(&delegate_key.to_bytes());
-    match fs::write(&path, &blob) {
-        Ok(()) => {
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o600));
-            }
-            tracing::info!("init: minted a new identity and persisted it");
-        }
-        // Not fatal: the module still works, the address just will not survive a
-        // restart. Say which it is instead of failing to start.
-        Err(e) => tracing::warn!("init: could not persist the identity ({e}); it is ephemeral"),
+    if !write_private_identity(&path, &blob)? {
+        // Another initializer sharing this persistence root published first.
+        // Re-read its identity; never overwrite it with our losing candidate.
+        return load_or_create_identity(persistence_path);
+    }
+    tracing::info!("init: minted a new identity and persisted it");
+
+    Ok((account_key, delegate_key))
+}
+
+fn read_private_identity(path: &Path) -> io::Result<Option<[u8; 64]>> {
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW);
+    }
+    #[cfg(not(unix))]
+    if path
+        .symlink_metadata()
+        .is_ok_and(|metadata| metadata.file_type().is_symlink())
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "identity.key must not be a symlink",
+        ));
     }
 
-    (account_key, delegate_key)
+    let mut file = match options.open(path) {
+        Ok(file) => file,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    let metadata = file.metadata()?;
+    if !metadata.is_file() || metadata.len() != 64 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "identity.key is not a regular 64-byte file (size {})",
+                metadata.len()
+            ),
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        file.set_permissions(fs::Permissions::from_mode(0o600))?;
+    }
+    let mut bytes = [0u8; 64];
+    file.read_exact(&mut bytes)?;
+    Ok(Some(bytes))
+}
+
+fn write_private_identity(path: &Path, blob: &[u8]) -> io::Result<bool> {
+    let parent = path.parent().ok_or_else(|| {
+        io::Error::new(io::ErrorKind::InvalidInput, "identity path has no parent")
+    })?;
+    let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        tmp.as_file()
+            .set_permissions(fs::Permissions::from_mode(0o600))?;
+    }
+    tmp.write_all(blob)?;
+    tmp.as_file().sync_all()?;
+    match tmp.persist_noclobber(path) {
+        Ok(file) => {
+            file.sync_all()?;
+            #[cfg(unix)]
+            fs::File::open(parent)?.sync_all()?;
+            Ok(true)
+        }
+        Err(e) if e.error.kind() == io::ErrorKind::AlreadyExists => Ok(false),
+        Err(e) => Err(e.error),
+    }
 }
 
 pub(crate) fn initialize() -> Result<ModuleState, InitError> {
@@ -158,18 +214,34 @@ pub(crate) fn initialize() -> Result<ModuleState, InitError> {
         InitError::Internal(format!("cannot create instance persistence path: {e}"))
     })?;
 
-    // Storage backs libchat's identity and MLS/crypto state. Ephemeral by
-    // default (see `PERSISTENCE_ENABLED`): DirectV1 has no reload path yet, so an
-    // in-memory store is honest about chats not surviving a restart. The
-    // SQLCipher path stays here, behind the switch, for when reload lands.
+    let (account_key, delegate_key) = load_or_create_identity(&persistence_path)
+        .map_err(|e| InitError::Internal(format!("load identity failed: {e}")))?;
+    // Key SQLCipher from both private identities, never from a public path. The
+    // identity file is mode 0600; no second key file or logged secret is created.
+    let store_key = hex::encode([account_key.to_bytes(), delegate_key.to_bytes()].concat());
+
+    let db_path = format!("{persistence_path}/identity.db");
+    let had_crypto_store = Path::new(&db_path).exists();
+    let state_path = PathBuf::from(format!("{persistence_path}/history.json"));
+    let (state, archived_history) =
+        load_restart_state(&state_path, had_crypto_store || !PERSISTENCE_ENABLED)
+            .map_err(|e| InitError::Internal(format!("load restart state failed: {e}")))?;
+    if archived_history {
+        tracing::warn!(
+            "init: pre-persistence conversations, if any, were archived because their crypto state cannot be resumed"
+        );
+    }
+
+    // Storage backs libchat's identity and MLS/crypto state. At the pinned
+    // libchat revision, DirectV1's underlying GroupV1 state reloads from this
+    // store. GroupV2 is filtered out of display state below because it remains
+    // explicitly non-reloadable upstream.
     let storage = if PERSISTENCE_ENABLED {
-        let db_path = format!("{persistence_path}/identity.db");
-        // Static key derived from the persistence path. Not secret; satisfies
-        // SQLCipher's keying requirement. A user-provided passphrase is a
-        // future enhancement.
-        let key = format!("rust-chat-{}", persistence_path.replace('/', "_"));
-        ChatStorage::new(StorageConfig::Encrypted { path: db_path, key })
-            .map_err(|e| InitError::Internal(format!("open store failed: {e:?}")))?
+        ChatStorage::new(StorageConfig::Encrypted {
+            path: db_path,
+            key: store_key,
+        })
+        .map_err(|e| InitError::Internal(format!("open store failed: {e:?}")))?
     } else {
         ChatStorage::in_memory()
     };
@@ -190,8 +262,7 @@ pub(crate) fn initialize() -> Result<ModuleState, InitError> {
     // with no workers and no way to stop it. Building the client subscribes the
     // core's inbound addresses, which queue on `subscribe_rx` until the node starts.
     //
-    // Identity is ephemeral (see `PERSISTENCE_ENABLED`): a fresh account and
-    // delegate are minted each launch. `TestLogosAccount` holds the account key;
+    // `TestLogosAccount` holds the persisted account key;
     // the `DelegateSigner` is a pure device keypair, and the client composes
     // the account claim into its wire credential from the builder's account
     // address. The account signs a bundle endorsing the delegate's device key,
@@ -207,11 +278,8 @@ pub(crate) fn initialize() -> Result<ModuleState, InitError> {
     // rehydrated, which is what `TestLogosAccount::from_signing_key` and
     // `DelegateSigner::from_signing_key` exist for.
     //
-    // This makes the ADDRESS stable. It does NOT make conversations survive: MLS
-    // state is still in-memory (see `PERSISTENCE_ENABLED` — libchat has no
-    // DirectV1 reload path), so a peer must still start a new conversation after
-    // a restart. Saying that plainly beats implying chats come back.
-    let (account_key, delegate_key) = load_or_create_identity(&persistence_path);
+    // The same keys derive the SQLCipher key above, so DirectV1's MLS state and
+    // installation identity reopen together or fail initialization together.
     let account = TestLogosAccount::from_signing_key(account_key);
     let account_addr = account.address();
     let delegate = DelegateSigner::from_signing_key(delegate_key);
@@ -245,9 +313,6 @@ pub(crate) fn initialize() -> Result<ModuleState, InitError> {
     // account address (what `client.addr()` returns). Cached in the display
     // so `get_address` needn't take the client lock.
     let address = account_addr;
-
-    let state_path = PathBuf::from(format!("{persistence_path}/history.json"));
-    let state = load_display(&state_path);
 
     // Register listeners before the node starts — `connectionStateChanged`
     // fires during start and is not re-emitted, so a late subscribe misses it.
@@ -441,16 +506,6 @@ fn save_display(d: &Display) -> io::Result<()> {
         return Ok(());
     }
     save_state(&d.state, &d.state_path)
-}
-
-/// Load the display state, or start empty when persistence is disabled
-/// (ephemeral mode). See
-/// [`module::PERSISTENCE_ENABLED`](crate::module::PERSISTENCE_ENABLED).
-fn load_display(path: &Path) -> AppState {
-    if !PERSISTENCE_ENABLED {
-        return AppState::default();
-    }
-    load_state(path)
 }
 
 // ── Identity ─────────────────────────────────────────────────────────────────
@@ -871,7 +926,7 @@ pub(crate) fn record_members_changed(convo_id: &str) {
 
 #[cfg(test)]
 mod tests {
-    use super::member_address;
+    use super::{load_or_create_identity, member_address};
     use libchat::IdentId;
     use logos_generic_chat::GroupMember;
 
@@ -892,5 +947,92 @@ mod tests {
             pending: false,
         };
         assert_eq!(member_address(no_account), "");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn persisted_identity_is_private_and_stable() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().to_string_lossy();
+        let first = load_or_create_identity(&path).unwrap();
+        let identity_path = dir.path().join("identity.key");
+        assert_eq!(
+            std::fs::metadata(&identity_path)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+
+        let second = load_or_create_identity(&path).unwrap();
+        assert_eq!(first.0.to_bytes(), second.0.to_bytes());
+        assert_eq!(first.1.to_bytes(), second.1.to_bytes());
+    }
+
+    #[test]
+    fn corrupt_identity_is_not_replaced_or_orphaned() {
+        let dir = tempfile::tempdir().unwrap();
+        let identity_path = dir.path().join("identity.key");
+        std::fs::write(&identity_path, b"broken").unwrap();
+
+        let result = load_or_create_identity(&dir.path().to_string_lossy());
+
+        assert!(result.is_err());
+        assert_eq!(std::fs::read(identity_path).unwrap(), b"broken");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn identity_symlink_is_rejected_without_touching_target() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("outside.key");
+        std::fs::write(&target, [7u8; 64]).unwrap();
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o640)).unwrap();
+        symlink(&target, dir.path().join("identity.key")).unwrap();
+
+        let result = load_or_create_identity(&dir.path().to_string_lossy());
+
+        assert!(result.is_err());
+        assert_eq!(std::fs::read(&target).unwrap(), [7u8; 64]);
+        assert_eq!(
+            std::fs::metadata(target).unwrap().permissions().mode() & 0o777,
+            0o640
+        );
+    }
+
+    #[test]
+    fn concurrent_initializers_converge_without_clobbering_identity() {
+        use std::sync::{Arc, Barrier};
+
+        for _ in 0..256 {
+            let dir = tempfile::tempdir().unwrap();
+            let path = Arc::new(dir.path().to_string_lossy().into_owned());
+            let barrier = Arc::new(Barrier::new(2));
+            let mut workers = Vec::new();
+            for _ in 0..2 {
+                let path = path.clone();
+                let barrier = barrier.clone();
+                workers.push(std::thread::spawn(move || {
+                    barrier.wait();
+                    load_or_create_identity(&path).unwrap()
+                }));
+            }
+
+            let first = workers.remove(0).join().unwrap();
+            let second = workers.remove(0).join().unwrap();
+            assert_eq!(first.0.to_bytes(), second.0.to_bytes());
+            assert_eq!(first.1.to_bytes(), second.1.to_bytes());
+            assert_eq!(
+                std::fs::read(dir.path().join("identity.key"))
+                    .unwrap()
+                    .len(),
+                64
+            );
+        }
     }
 }

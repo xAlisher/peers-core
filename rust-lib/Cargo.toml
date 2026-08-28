@@ -72,6 +72,10 @@ tracing-core       = "0.1"
 # groups a log directory into runs by. Already in the graph, so declaring it
 # builds nothing new.
 chrono         = { version = "0.4", default-features = false, features = ["clock", "std"] }
+# Private atomic no-clobber publication for identity.key.
+tempfile        = "3"
+# O_NOFOLLOW for fd-based identity.key reads on Unix.
+libc            = "0.2"
 
 # libchat's `crypto` crate is written for the xeddsa 1.0 API. Cargo's
 # default SemVer resolution would pick 1.1.0 (released since), whose
@@ -79,7 +83,3 @@ chrono         = { version = "0.4", default-features = false, features = ["clock
 # `crypto` crate. Pin to 1.0.2 (libchat's own declared version) to keep
 # the transitive build working.
 xeddsa         = "=1.0.2"
-
-[dev-dependencies]
-# A directory the run-log tests can rotate and prune in.
-tempfile = "3"

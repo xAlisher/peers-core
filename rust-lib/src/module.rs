@@ -33,17 +33,13 @@ use crate::persistence::AppState;
 
 /// The chat client as this module configures it: a delegate identity associated
 /// with an ephemeral account, the delivery_module-backed [`SdkDelivery`]
-/// transport, the devnet contact registry, and an in-memory store. Chats are
-/// ephemeral (see [`PERSISTENCE_ENABLED`]).
+/// transport, the devnet contact registry, and an encrypted persistent store.
 pub(crate) type Client = ChatClient<SdkDelivery, ContactRegistry<SdkPublisher>, ChatStorage>;
 
-/// Whether chat state persists across restarts. Off: identity, MLS/crypto state,
-/// and the display history are all ephemeral. DirectV1 has no reload path in
-/// libchat yet (a DirectV1 conversation's MLS state is never reloaded), so
-/// persisting would strand crypto state a restart can't resume. The persistence
-/// code (SQLCipher store, `history.json`) is kept behind this switch; flip it on
-/// once libchat can reload DirectV1 state.
-pub(crate) const PERSISTENCE_ENABLED: bool = false;
+/// The pinned libchat revision restores DirectV1's underlying GroupV1 state
+/// from `ChatStorage`. GroupV2 is still non-reloadable and is filtered from the
+/// display state on startup rather than being presented as a live conversation.
+pub(crate) const PERSISTENCE_ENABLED: bool = true;
 
 // ── Delivery state ──────────────────────────────────────────────────────────
 
