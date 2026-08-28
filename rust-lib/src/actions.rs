@@ -213,6 +213,12 @@ pub(crate) fn initialize() -> Result<ModuleState, InitError> {
     fs::create_dir_all(&persistence_path).map_err(|e| {
         InitError::Internal(format!("cannot create instance persistence path: {e}"))
     })?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&persistence_path, fs::Permissions::from_mode(0o700))
+            .map_err(|e| InitError::Internal(format!("secure persistence path failed: {e}")))?;
+    }
 
     let (account_key, delegate_key) = load_or_create_identity(&persistence_path)
         .map_err(|e| InitError::Internal(format!("load identity failed: {e}")))?;
@@ -237,11 +243,21 @@ pub(crate) fn initialize() -> Result<ModuleState, InitError> {
     // store. GroupV2 is filtered out of display state below because it remains
     // explicitly non-reloadable upstream.
     let storage = if PERSISTENCE_ENABLED {
-        ChatStorage::new(StorageConfig::Encrypted {
+        let storage = ChatStorage::new(StorageConfig::Encrypted {
             path: db_path,
             key: store_key,
         })
-        .map_err(|e| InitError::Internal(format!("open store failed: {e:?}")))?
+        .map_err(|e| InitError::Internal(format!("open store failed: {e:?}")))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(
+                format!("{persistence_path}/identity.db"),
+                fs::Permissions::from_mode(0o600),
+            )
+            .map_err(|e| InitError::Internal(format!("secure store failed: {e}")))?;
+        }
+        storage
     } else {
         ChatStorage::in_memory()
     };
