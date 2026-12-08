@@ -40,7 +40,7 @@ const DEFAULT_LEVEL: &str = "info";
 /// groups a directory's files into runs by reading this shape, and reads the
 /// stem off the announced path, so a second writer keeping its own log in the
 /// same directory is grouped separately without either knowing about the other.
-const STEM: &str = "chat_module";
+const STEM: &str = "peers_core";
 const STAMP_FORMAT: &str = "%Y%m%d_%H%M%S";
 /// The time a file line leads with. ISO-8601 to the millisecond, which is what
 /// reading this log against another writer's takes.
@@ -61,11 +61,11 @@ const KEEP_RUNS: usize = 10;
 /// `info` sites than libchat, most of them per-consensus-round), and they would
 /// bury the handful of lifecycle events this exists to surface.
 ///
-/// `chat_module` is one of the targets because most of a run's story is this
+/// `peers_core` is one of the targets because most of a run's story is this
 /// module's own: what libchat and the generic client log is mostly warnings on
 /// failure paths, so a healthy run through them alone says little.
 fn filter_for(level: &str) -> String {
-    format!("warn,chat_module={level},libchat={level},logos_generic_chat={level}")
+    format!("warn,peers_core={level},libchat={level},logos_generic_chat={level}")
 }
 
 /// The level a client may ask the chat core to log at. Anything else — absent,
@@ -126,7 +126,7 @@ pub(crate) fn install_once(level: &str) {
             }
             Err(reason) => {
                 eprintln!(
-                    "Warning: chat_module: no log file ({reason}); the chat \
+                    "Warning: peers_core: no log file ({reason}); the chat \
                      core's events reach stderr only"
                 );
                 (RunLog::inert(), String::new())
@@ -171,9 +171,9 @@ pub(crate) fn install_once(level: &str) {
         // stderr half only — the file is written directly and passes nothing,
         // which is what makes `debug` and `trace` worth asking for.
         match installed {
-            Ok(()) => eprintln!("chat_module: logging {selected} to {destination}"),
+            Ok(()) => eprintln!("peers_core: logging {selected} to {destination}"),
             Err(error) => eprintln!(
-                "Warning: chat_module: another subscriber is already installed, \
+                "Warning: peers_core: another subscriber is already installed, \
                  the chat core's events will not be logged: {error}"
             ),
         }
@@ -549,9 +549,9 @@ mod tests {
         assert_eq!(
             directives(EnvFilter::new(filter_for(DEFAULT_LEVEL))),
             [
-                "chat_module=info",
                 "libchat=info",
                 "logos_generic_chat=info",
+                "peers_core=info",
                 "warn"
             ]
         );
@@ -565,9 +565,9 @@ mod tests {
             assert_eq!(
                 directives(filter_from(None, level_or_default(level))),
                 [
-                    format!("chat_module={level}"),
                     format!("libchat={level}"),
                     format!("logos_generic_chat={level}"),
+                    format!("peers_core={level}"),
                     "warn".to_string()
                 ],
                 "{level} must reach the chat core's targets alone"
@@ -626,7 +626,7 @@ mod tests {
 
         assert_eq!(
             line,
-            "WARNING: chat_module::logging::tests: wakeup failed convo=3f2a\n"
+            "WARNING: peers_core::logging::tests: wakeup failed convo=3f2a\n"
         );
     }
 
@@ -643,7 +643,7 @@ mod tests {
         );
         assert_eq!(
             rest,
-            "WARNING: chat_module::logging::tests: wakeup failed\n"
+            "WARNING: peers_core::logging::tests: wakeup failed\n"
         );
     }
 
@@ -655,9 +655,9 @@ mod tests {
         let directory = tempfile::tempdir().expect("a temporary directory");
         let log = log_at(directory.path(), "20260730_120000");
 
-        log.write_stamped("CRITICAL: chat_module: panic at group_v1.rs:340:14: boom");
+        log.write_stamped("CRITICAL: peers_core: panic at group_v1.rs:340:14: boom");
 
-        let written = fs::read_to_string(directory.path().join("chat_module_20260730_120000.log"))
+        let written = fs::read_to_string(directory.path().join("peers_core_20260730_120000.log"))
             .expect("the line was written");
         let (stamp, rest) = written.split_once(' ').expect("a time, then the line");
         assert!(
@@ -666,7 +666,7 @@ mod tests {
         );
         assert_eq!(
             rest,
-            "CRITICAL: chat_module: panic at group_v1.rs:340:14: boom\n"
+            "CRITICAL: peers_core: panic at group_v1.rs:340:14: boom\n"
         );
     }
 
@@ -678,11 +678,11 @@ mod tests {
         let log = log_at(directory.path(), "20260730_120000");
         let held = log.0.lock().expect("run log poisoned");
 
-        log.write_stamped("CRITICAL: chat_module: panic while holding the file");
+        log.write_stamped("CRITICAL: peers_core: panic while holding the file");
 
         drop(held);
         assert_eq!(
-            fs::read_to_string(directory.path().join("chat_module_20260730_120000.log"))
+            fs::read_to_string(directory.path().join("peers_core_20260730_120000.log"))
                 .expect("the file is readable"),
             ""
         );
@@ -713,8 +713,8 @@ mod tests {
         assert_eq!(
             file_names(directory.path()),
             [
-                "chat_module_20260730_142811.001.log",
-                "chat_module_20260730_142811.log"
+                "peers_core_20260730_142811.001.log",
+                "peers_core_20260730_142811.log"
             ]
         );
         assert_eq!(
@@ -743,7 +743,7 @@ mod tests {
         // Another writer's log in the same directory, and a file that only looks
         // like a run.
         File::create(directory.path().join("chat_ui_20260701_120000.log")).expect("writable");
-        File::create(directory.path().join("chat_module_notastamp.log")).expect("writable");
+        File::create(directory.path().join("peers_core_notastamp.log")).expect("writable");
 
         prune_runs(directory.path());
 
@@ -754,7 +754,7 @@ mod tests {
             "another writer's log is not this module's to delete"
         );
         assert!(
-            kept.contains(&"chat_module_notastamp.log".to_string()),
+            kept.contains(&"peers_core_notastamp.log".to_string()),
             "a file carrying no stamp belongs to no run"
         );
 
@@ -775,20 +775,20 @@ mod tests {
     #[test]
     fn only_this_modules_run_files_carry_a_stamp() {
         assert_eq!(
-            stamp_of("chat_module_20260730_142811.log"),
+            stamp_of("peers_core_20260730_142811.log"),
             Some("20260730_142811")
         );
         assert_eq!(
-            stamp_of("chat_module_20260730_142811.007.log"),
+            stamp_of("peers_core_20260730_142811.007.log"),
             Some("20260730_142811")
         );
         for stranger in [
             "chat_ui_20260730_142811.log",
-            "chat_module_20260730_142811.log.bak",
-            "chat_module_2026073_142811.log",
-            "chat_module_20260730_14281x.log",
-            "chat_module_20260730_142811.7.log",
-            "chat_module.log",
+            "peers_core_20260730_142811.log.bak",
+            "peers_core_2026073_142811.log",
+            "peers_core_20260730_14281x.log",
+            "peers_core_20260730_142811.7.log",
+            "peers_core.log",
         ] {
             assert_eq!(stamp_of(stranger), None, "{stranger} is not one of ours");
         }

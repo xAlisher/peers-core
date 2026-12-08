@@ -1,19 +1,19 @@
 {
-  "name": "chat_module",
-  "display_name": "Chat Module",
+  "name": "peers_core",
+  "display_name": "Peers Core",
   "version": "0.4.0",
-  "description": "Chat module for Logos",
+  "description": "Peers chat core — MLS conversations over delivery_module, built on peers-libchat so it speaks the Peers graph-hiding wire format.",
   "author": "Logos Core Team",
   "type": "core",
   "interface": "cdylib",
   "category": "chat",
-  "main": "chat_module_plugin",
+  "main": "peers_core_plugin",
   "dependencies": [{ "name": "delivery_module", "version": ">=0.4.0" }],
   "include": [],
   "capabilities": [],
 
   "codegen": {
-    "lidl": "rust-lib/chat_module.lidl",
+    "lidl": "rust-lib/peers_core.lidl",
     "rust": { "crate": "rust-lib" }
   },
 

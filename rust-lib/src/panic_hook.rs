@@ -34,12 +34,12 @@ pub(crate) fn install_once() {
                 Some(loc) => format!("{}:{}:{}", loc.file(), loc.line(), loc.column()),
                 None => "<unknown location>".to_string(),
             };
-            eprintln!("chat_module: panic at {origin}: {msg}");
+            eprintln!("peers_core: panic at {origin}: {msg}");
             // Forced, not `capture`: this is the one line that has to carry a
             // trace, and leaving it to `RUST_BACKTRACE` means the run that
             // crashed is the run that did not record why.
             logging::write_line(&format!(
-                "CRITICAL: chat_module: panic at {origin}: {msg}\n{}",
+                "CRITICAL: peers_core: panic at {origin}: {msg}\n{}",
                 Backtrace::force_capture()
             ));
             previous(info);

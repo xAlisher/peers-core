@@ -9,9 +9,9 @@
 ; (docs/lidl2rst.py renders them), so keep them true of the implementation.
 ;
 ; The record types below are the contract's source of truth for wire shapes.
-module chat_module {
+module peers_core {
   version "0.4.0"
-  description "Chat module for Logos: e2e-encrypted conversations over delivery_module."
+  description "Peers chat core: e2e-encrypted graph-hidden conversations over delivery_module."
   category "chat"
   depends [delivery_module]
 
@@ -111,6 +111,11 @@ module chat_module {
     ; LOGOS_CHAT_DELIVERY_CONFIG_PATH, a JSON file whose object is passed to
     ; delivery_module's createNode instead.
     ? delivery_preset: tstr
+    ; A delivery entry node to pin in delivery_module's layered config
+    ; (`messagingOverrides.entry-node`), as a libp2p multiaddr
+    ; ("/dns4/<host>/tcp/<port>/p2p/<peerId>"). Absent or empty uses the preset's
+    ; own bootstrap nodes. Ignored when LOGOS_CHAT_DELIVERY_CONFIG_PATH is set.
+    ? delivery_node: tstr
     ; How much of the chat core's own account of a run to log:
     ; "error" | "warn" | "info" | "debug" | "trace". Absent or unrecognised
     ; means "info". Read once, at init: a later init leaves it as it was.

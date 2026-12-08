@@ -1,5 +1,5 @@
 {
-  description = "Logos Chat Module";
+  description = "Peers Core — the Peers MLS chat core for Logos Basecamp, built on peers-libchat";
 
   # Pull pre-built artifacts (delivery module, liblogosdelivery, …) from the
   # self-hosted Logos Attic cache, for local builds too — CI configures its
@@ -55,10 +55,10 @@
       packages = forAllTargets (system:
         let m = (module system).packages.${system};
         in m // {
-          # CI builds `.#chat_module`; alias it to the plugin package. The full
+          # CI builds `.#peers_core`; alias it to the plugin package. The full
           # set `m` (default, install, lidl, …) is exposed too, so the UI module
-          # can consume chat_module's published .lidl contract.
-          chat_module = m.default;
+          # can consume peers_core's published .lidl contract.
+          peers_core = m.default;
 
           # Re-export the matching delivery package for every target, including
           # Windows, so the two modules can be installed together.
@@ -89,13 +89,13 @@
           sdkSrc = logos-module-builder.packages.${system}.rust-sdk-src;
           deliveryLidl = logos-delivery-module.packages.${system}.lidl;
           generate = pkgs.writeShellApplication {
-            name = "chat-module-generate";
+            name = "peers-core-generate";
             runtimeInputs = [ lidlGen pkgs.git ];
             text = ''
               root="$(git rev-parse --show-toplevel)"
               echo "generating rust-lib/generated/provider_gen.rs ..."
               mkdir -p "$root/rust-lib/generated"
-              logos-lidl-gen "$root/rust-lib/chat_module.lidl" --provider \
+              logos-lidl-gen "$root/rust-lib/peers_core.lidl" --provider \
                 --dep delivery_module="${deliveryLidl}/delivery_module.lidl" \
                 -o "$root/rust-lib/generated/provider_gen.rs"
               echo "staging the SDK source at logos-rust-sdk-src/ ..."
@@ -108,7 +108,7 @@
         in {
           generate = {
             type = "app";
-            program = "${generate}/bin/chat-module-generate";
+            program = "${generate}/bin/peers-core-generate";
           };
         });
 

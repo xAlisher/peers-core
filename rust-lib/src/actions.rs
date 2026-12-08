@@ -382,7 +382,11 @@ fn registry_url(override_url: Option<String>) -> String {
 ///
 /// # Errors
 /// When the file cannot be read, or does not hold a JSON object.
-fn delivery_config(preset: &str, config_path: Option<&str>) -> Result<(String, String), String> {
+fn delivery_config(
+    preset: &str,
+    entry_node: &str,
+    config_path: Option<&str>,
+) -> Result<(String, String), String> {
     let Some(path) = config_path else {
         // The layered app-developer shape from delivery_module's docs. Only
         // wrapper keys may sit at the top level: any bare key (a top-level
@@ -390,12 +394,19 @@ fn delivery_config(preset: &str, config_path: Option<&str>) -> Result<(String, S
         // whose port defaults are fixed values — the layered path defaults
         // every unpinned listening port to 0 (OS-assigned), which is what keeps
         // instances sharing a host apart.
+        let mut overrides = serde_json::json!({ "logLevel": "ERROR" });
+        let source = if entry_node.is_empty() {
+            format!("preset {preset}")
+        } else {
+            overrides["entry-node"] = serde_json::json!([entry_node]);
+            format!("preset {preset} (entry-node {entry_node})")
+        };
         let config = serde_json::json!({
             "mode": "Core",
             "preset": preset,
-            "messagingOverrides": { "logLevel": "ERROR" },
+            "messagingOverrides": overrides,
         });
-        return Ok((config.to_string(), format!("preset {preset}")));
+        return Ok((config.to_string(), source));
     };
     let text = std::fs::read_to_string(path)
         .map_err(|e| format!("{DELIVERY_CONFIG_PATH_ENV}: cannot read {path}: {e}"))?;
@@ -442,9 +453,9 @@ fn own_node_source() -> MutexGuard<'static, Option<String>> {
 /// first consumer to bootstrap configures the node for every consumer after it;
 /// this module then joins that node and reports it as adopted. Drop these calls
 /// once the host bootstraps delivery_module and exposes it ready-to-use.
-pub(crate) fn start_delivery_bootstrap(preset: &str) {
+pub(crate) fn start_delivery_bootstrap(preset: &str, entry_node: &str) {
     let config_path = env_override(DELIVERY_CONFIG_PATH_ENV);
-    let (config_json, source) = match delivery_config(preset, config_path.as_deref()) {
+    let (config_json, source) = match delivery_config(preset, entry_node, config_path.as_deref()) {
         Ok(config) => config,
         Err(e) => {
             tracing::error!("init: {e}");
@@ -1218,12 +1229,28 @@ mod tests {
 
     #[test]
     fn delivery_config_without_a_file_uses_the_preset() {
-        let (config, source) = delivery_config("logos.dev", None).unwrap();
+        let (config, source) = delivery_config("logos.dev", "", None).unwrap();
         let config: serde_json::Value = serde_json::from_str(&config).unwrap();
         assert_eq!(config["mode"], "Core");
         assert_eq!(config["preset"], "logos.dev");
         assert_eq!(config["messagingOverrides"]["logLevel"], "ERROR");
+        assert!(config["messagingOverrides"]["entry-node"].is_null());
         assert_eq!(source, "preset logos.dev");
+    }
+
+    #[test]
+    fn delivery_config_pins_entry_node_in_layered_shape() {
+        let node = "/dns4/msg.logos.live/tcp/30304/p2p/16Uiu2HAmTest";
+        let (config, source) = delivery_config("logos.test", node, None).unwrap();
+        let config: serde_json::Value = serde_json::from_str(&config).unwrap();
+        assert_eq!(config["mode"], "Core");
+        assert_eq!(config["preset"], "logos.test");
+        assert_eq!(config["messagingOverrides"]["logLevel"], "ERROR");
+        assert_eq!(
+            config["messagingOverrides"]["entry-node"],
+            serde_json::json!([node])
+        );
+        assert_eq!(source, format!("preset logos.test (entry-node {node})"));
     }
 
     #[test]
@@ -1234,7 +1261,7 @@ mod tests {
         std::fs::write(&path, file).unwrap();
         let path = path.to_str().unwrap();
 
-        let (config, source) = delivery_config("logos.test", Some(path)).unwrap();
+        let (config, source) = delivery_config("logos.test", "", Some(path)).unwrap();
         let config: serde_json::Value = serde_json::from_str(&config).unwrap();
         assert_eq!(
             config,
@@ -1253,7 +1280,7 @@ mod tests {
         std::fs::write(&array, "[1, 2]").unwrap();
 
         for path in [&missing, &invalid, &array] {
-            let err = delivery_config("logos.test", Some(path.to_str().unwrap())).unwrap_err();
+            let err = delivery_config("logos.test", "", Some(path.to_str().unwrap())).unwrap_err();
             assert!(err.starts_with(DELIVERY_CONFIG_PATH_ENV), "{err}");
         }
     }

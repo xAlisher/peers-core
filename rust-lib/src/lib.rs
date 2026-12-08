@@ -67,13 +67,13 @@ pub(crate) use generated::*;
 /// exists only to satisfy the `result` return type.
 const ERR_LOCK_POISONED: &str = "internal error: module lock poisoned";
 
-/// The `ChatModule` contract implementation. Stateless: all module state lives
+/// The `PeersCoreModule` contract implementation. Stateless: all module state lives
 /// in the [`module`] singleton and the display lock, so every method delegates
 /// to `actions` (which own their locking) and `&mut self` is unused.
 #[derive(Default)]
-struct ChatModuleImpl;
+struct PeersCoreModuleImpl;
 
-impl ChatModule for ChatModuleImpl {
+impl PeersCoreModule for PeersCoreModuleImpl {
     fn init(&mut self, config: ChatConfig) -> Result<Value, String> {
         panic_hook::install_once();
         logging::install_once(config.log_level.as_deref().unwrap_or_default());
@@ -82,6 +82,7 @@ impl ChatModule for ChatModuleImpl {
             "" => "logos.test",
             named => named,
         };
+        let delivery_node = config.delivery_node.as_deref().unwrap_or_default();
 
         match module().install_with(actions::initialize) {
             Err(_) => Err(ERR_LOCK_POISONED.to_string()),
@@ -90,13 +91,13 @@ impl ChatModule for ChatModuleImpl {
                 // State is installed and the module lock is released; only now
                 // bootstrap delivery, so its async completion callbacks acquire
                 // a free lock instead of re-entering the one init holds.
-                actions::start_delivery_bootstrap(preset);
+                actions::start_delivery_bootstrap(preset, delivery_node);
                 Ok(Value::Null)
             }
             Ok(Ok(InstallOutcome::AlreadyInstalled)) => {
                 if actions::claim_delivery_retry() {
                     tracing::info!("init: delivery never started, bootstrapping it again");
-                    actions::start_delivery_bootstrap(preset);
+                    actions::start_delivery_bootstrap(preset, delivery_node);
                 } else {
                     tracing::warn!(
                         "init: already initialised; any new arguments are ignored, \
@@ -220,8 +221,8 @@ impl ChatModule for ChatModuleImpl {
 }
 
 /// Install hook resolved by the generated scaffold (invoked lazily on first
-/// dispatch); wires `ChatModuleImpl` as the module implementation.
+/// dispatch); wires `PeersCoreModuleImpl` as the module implementation.
 #[no_mangle]
 pub extern "Rust" fn logos_module_install() {
-    install::<ChatModuleImpl>();
+    install::<PeersCoreModuleImpl>();
 }
